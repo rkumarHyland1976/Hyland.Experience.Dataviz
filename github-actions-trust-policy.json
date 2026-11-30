@@ -4,7 +4,7 @@
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+        "Federated": "arn:aws:iam::792563293790:oidc-provider/token.actions.githubusercontent.com"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
@@ -12,7 +12,11 @@
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
         },
         "StringLike": {
-          "token.actions.githubusercontent.com:sub": "repo:YOUR-ORG/sample-project:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": [
+            "repo:rkumarHyland1976/Hyland.Experience.Dataviz:environment:sandbox-apply",
+            "repo:rkumarHyland1976/Hyland.Experience.Dataviz:environment:dev-apply",
+            "repo:rkumarHyland1976/Hyland.Experience.Dataviz:environment:staging-apply"
+          ]
         }
       }
     }

@@ -1,0 +1,36 @@
+name: Build and Scan Docker Images
+description: Builds the API container image and scans it with Trivy.
+
+inputs:
+  API_IMAGE_NAME:
+    description: Image name (without registry) of the API.
+    required: true
+  PROVISIONING_LAMBDA_IMAGE_NAME:
+    description: Image name of the Lambda (leave empty when the repository has none).
+    required: false
+    default: ""
+  VERSION:
+    description: Image tag.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build API image
+      shell: bash
+      run: docker build -t "${{ inputs.API_IMAGE_NAME }}:${{ inputs.VERSION }}" .
+
+    - name: Scan API image
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.API_IMAGE_NAME }}:${{ inputs.VERSION }}
+        format: sarif
+        output: trivy-image-results.sarif
+
+    - name: Upload image scan results
+      if: always() && hashFiles('trivy-image-results.sarif') != ''
+      uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.35.0
+      continue-on-error: true
+      with:
+        sarif_file: trivy-image-results.sarif
+        category: trivy-image

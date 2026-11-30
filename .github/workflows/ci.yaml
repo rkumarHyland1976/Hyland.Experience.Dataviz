@@ -1,226 +1,95 @@
-name: CI Pipeline
+name: Pull Requests
 
 on:
   pull_request:
-    branches: [ main, master ]
-  push:
-    branches: [ main, master, develop, feature/setup-infrastructure ]
-  workflow_dispatch:
+    branches:
+      - main
+      - master
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+  checks: write
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  DOTNET_VERSION: '8.0'
+  # Change these values to match your project
+  API_IMAGE_NAME: sample-project-api
+  SONAR_PROJECT_KEY: sample-project-api
+  API_PROJECT_NAME: Hyland.Experience.SampleProject.Api
+
+  # Below this doesn't need to change
+  TEST_RESULT_PATH: .artifacts/tests
 
 jobs:
-  setup:
+  checkbotbuild:
+    name: Check dependabot build
+    if: ${{ github.event.sender.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      image_tag: ${{ steps.version.outputs.image_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - run: |
+          echo "This workflow run was triggered by dependabot. Validate the upgraded dependencies, then add the 'CI' label to the pull request to trigger this workflow."
+          exit 1
+
+  env-setup:
+    runs-on: ubuntu-latest
+    if: ${{ (github.event.action != 'labeled' && github.event.sender.login != 'dependabot[bot]') || (github.event.action == 'labeled' && github.event.label.name == 'CI') }}
+    steps: [run: echo]
+    outputs:
+      TEST_RESULT_PATH: ${{ env.TEST_RESULT_PATH }}
+
+  calculate-version:
+    name: Calculate Version
+    runs-on: ubuntu-latest
+    needs: [env-setup]
+    outputs:
+      version: ${{ steps.calculate-version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Generate version
-        id: version
-        run: |
-          VERSION=$(date +%Y.%m.%d.%H%M%S)
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "image_tag=ghcr.io/${{ github.repository }}:${VERSION}" >> $GITHUB_OUTPUT
-          echo "::notice::Generated version: ${VERSION}"
+      - uses: ./.github/actions/calculate-version
+        id: calculate-version
+
+  source-validation:
+    name: "Source File Validation"
+    uses: ./.github/workflows/source-validation.yaml
+    needs: [env-setup]
+    secrets: inherit
+
+  integration-tests:
+    name: "Integration Tests"
+    uses: ./.github/workflows/integration-tests.yaml
+    needs: [env-setup]
+    with:
+      TEST_RESULT_PATH: ${{ needs.env-setup.outputs.TEST_RESULT_PATH }}
+    secrets: inherit
 
   build:
-    needs: setup
+    name: Build
     runs-on: ubuntu-latest
+    needs: [calculate-version, env-setup]
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - name: Build and Analyze
+        uses: ./.github/actions/build-and-analyze-project
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Restore dependencies
-        run: dotnet restore
-
-      - name: Build
-        run: dotnet build -c Release --no-restore
-
-      - name: Run unit tests
-        run: |
-          dotnet test test/Hyland.Experience.SampleProject.Api.UnitTests \
-            -c Release --no-build \
-            --logger "trx;LogFileName=test-results.trx" \
-            --collect:"XPlat Code Coverage" \
-            --results-directory test/TestResults
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v7
-        with:
-          directory: test/TestResults
-          flags: unittests
-          token: ${{ secrets.CODECOV_TOKEN }}
-        continue-on-error: true
-
-      - name: Archive test results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-results
-          path: test/TestResults/**
-          if-no-files-found: warn
-
-  code-quality:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Restore dependencies
-        run: dotnet restore
-
-      - name: Build for analysis
-        run: dotnet build -c Release --no-restore
-
-      - name: Run code analysis
-        run: |
-          dotnet tool install -g roslynator.dotnet.cli --version 1.0.1
-          roslynator analyze Hyland.Experience.SampleProject.sln --severity-level info
-
-      - name: Run SonarCloud Scan
-        uses: SonarSource/sonarcloud-github-action@master
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ env.SONAR_PROJECT_KEY }}
+          TEST_RESULT_PATH: ${{ env.TEST_RESULT_PATH }}
+          API_PROJECT_NAME: ${{ env.API_PROJECT_NAME }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-        continue-on-error: true
+          NUGET_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_RO_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  security:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run Grype vulnerability scan
-        id: grype
-        uses: anchore/scan-action@v7
+      - name: Build Docker Image
+        uses: ./.github/actions/build-and-scan-docker-images
         with:
-          path: .
-          fail-build: false
-          output-format: sarif
-          output-file: grype-results.sarif
-
-      - name: Upload Grype results
-        uses: github/codeql-action/upload-sarif@v3
-        if: always() && hashFiles('grype-results.sarif') != ''
-        with:
-          sarif_file: grype-results.sarif
-          category: grype
-
-      - name: Run Trivy security scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-
-      - name: Upload Trivy results
-        uses: github/codeql-action/upload-sarif@v3
-        if: always() && hashFiles('trivy-results.sarif') != ''
-        with:
-          sarif_file: trivy-results.sarif
-          category: trivy
-
-  docker-build:
-    needs: [build, code-quality, security]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          tags: ${{ needs.setup.outputs.image_tag }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  validate-infrastructure:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v2
-        with:
-          terraform_version: 1.6.0
-
-      - name: Validate Terraform
-        working-directory: deployments/terraform
-        run: |
-          terraform init -backend=false
-          terraform validate
-          terraform fmt -check -recursive
-
-      - name: TFLint
-        uses: terraform-linters/setup-tflint@v4
-
-      - name: Run TFLint
-        working-directory: deployments/terraform
-        run: |
-          tflint --init
-          tflint --recursive --minimum-failure-severity=error
-
-  validate-helm:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v3
-        with:
-          version: 'latest'
-
-      - name: Lint Helm charts
-        run: |
-          helm lint deployments/helm/sample-api
-          helm template deployments/helm/sample-api > /tmp/helm-output.yaml
-          cat /tmp/helm-output.yaml
-
-  summary:
-    needs: [build, code-quality, security, docker-build, validate-infrastructure, validate-helm]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Check pipeline status
-        run: |
-          if [ "${{ needs.build.result }}" != "success" ]; then
-            echo "❌ Build failed"
-            exit 1
-          fi
-          echo "✅ All checks passed"
+          API_IMAGE_NAME: ${{ env.API_IMAGE_NAME }}
+          VERSION: ci-${{ needs.calculate-version.outputs.version }}

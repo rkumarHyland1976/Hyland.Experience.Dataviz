@@ -25,7 +25,7 @@ public class SampleController : ControllerBase
     [ProducesResponseType(typeof(IEnumerable<Sample>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetAll()
     {
-        _logger.LogInformation("Fetching all samples");
+        _logger.LogInformation("Fetching all samples. testing Ci pipeline");
         return Ok(new List<Sample>());
     }
 

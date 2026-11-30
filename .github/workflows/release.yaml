@@ -1,239 +1,346 @@
-name: Release Pipeline
+name: Deployment
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Environment to deploy to'
-        required: true
-        default: 'staging'
-        type: choice
-        options:
-          - staging
-          - production
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  DOTNET_VERSION: '8.0'
+  # Change these values to match your project name
+  API_IMAGE_NAME: dataviz/api
+  AWS_API_IMAGE_TAGS: "team:dataviz,service:dataviz-api"
+  HELM_WORKING_DIRECTORY: ./deployments/helm/sample-api
+  API_PROJECT_NAME: Hyland.Experience.SampleProject.Api
+  DOTNET_VERSION: "8.0"
+
+  # TODO: AWS account IDs of this project in each environment (the sandbox account is 792563293790)
+  DATAVIZ_SANDBOX_AWS_ACCOUNT_ID: "792563293790"
+  DATAVIZ_DEV_AWS_ACCOUNT_ID: "TODO"
+  DATAVIZ_STAGING_AWS_ACCOUNT_ID: "TODO"
+
+  # The Kubernetes namespace where things will be deployed.
+  BASE_NAMESPACE: dataviz
+
+  # TODO: Change these values to the values given to you by NCP Onboarding
+  NCP_CLIENT_ID: dataviz
+  IRSA_ROLE_NAME_PREFIX: dataviz-api
+  NCP_ECR_ROLE_NAME: "@OIDC_ECR_dataviz"
+  GITHUB_DEPLOY_ROLE_NAME: "@OIDC_DatavizApi"
+  VAULT_NAMESPACE: dataviz
+
+  # Versions of Helm charts that you might change over time
+  ESO_HELMCHART_VERSION: "1.4.5-1"
+
+  # Below this doesn't need to change
+  TEST_RESULT_PATH: .artifacts/tests
+  NCP_SANDBOX_AWS_ACCOUNT_ID: 741190088140
+  NCP_DEV_AWS_ACCOUNT_ID: 320546172681
+  NCP_STAGING_AWS_ACCOUNT_ID: 832335297480
+  NCP_PROD_AWS_ACCOUNT_ID: 209863931514
+  AWS_REGION: us-east-1
+  NCP_CLUSTER_ID: "01"
+  RANCHER_NONPROD: https://rancher.us.staging.tools.hyland.dev
+  RANCHER_PROD: https://rancher.us.tools.hyland.dev
+
+permissions:
+  id-token: write
+  checks: write
+  security-events: write
+  actions: read
+  contents: read
+  packages: read
+
+# The jobs "build", "release-dev" and "release-staging" push to and promote between NCP ECR registries.
+# They run only once NCP onboarding is complete: set the repository variable NCP_ONBOARDED to "true"
+# and replace every TODO above. Until then "build-own-ecr" pushes the image to the ECR repository in
+# this project's own AWS account instead (repository variable ECR_REPOSITORY, secret AWS_ROLE_TO_ASSUME).
 
 jobs:
-  prepare:
+  env-setup:
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      environment: ${{ steps.env.outputs.environment }}
-      image_tag: ${{ steps.version.outputs.image_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - run: echo
+    outputs:
+      TEST_RESULT_PATH: ${{ env.TEST_RESULT_PATH }}
+
+  calculate-version:
+    name: Calculate Version
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.calculate-version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Generate version
-        id: version
+      # TODO: replace with ./.github/actions/calculate-version when the shared action is added to this repo
+      - name: Calculate version
+        id: calculate-version
         run: |
-          VERSION=$(git describe --tags --always --dirty)
-          VERSION=${VERSION#v}
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "image_tag=ghcr.io/${{ github.repository }}:${VERSION}" >> $GITHUB_OUTPUT
+          VERSION=$(git describe --tags --always)
+          echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Determine environment
-        id: env
-        run: |
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            echo "environment=staging" >> $GITHUB_OUTPUT
-          else
-            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
-          fi
-
-  test:
+  tests:
+    name: Tests
     runs-on: ubuntu-latest
+    needs: [env-setup]
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
-      - name: Run all tests
+      - name: Run tests
         run: |
           dotnet test -c Release \
             --logger "trx;LogFileName=test-results.trx" \
-            /p:CollectCoverage=true \
-            /p:CoverageFormat=opencover
+            --results-directory ${{ needs.env-setup.outputs.TEST_RESULT_PATH }}
 
-  build-and-push:
-    needs: [prepare, test]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v3
+      - name: Archive test results
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: test-results
+          path: ${{ needs.env-setup.outputs.TEST_RESULT_PATH }}
+          if-no-files-found: warn
+
+  build-own-ecr:
+    name: Build and Push to project ECR
+    runs-on: ubuntu-latest
+    if: ${{ vars.NCP_ONBOARDED != 'true' }}
+    environment: sandbox-apply
+    needs:
+      - calculate-version
+      - tests
+
+    env:
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'sample-project-api' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          role-session-name: gh-actions-ecr-repo=${{ env.NCP_CLIENT_ID }}-run=${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 900
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      # The repository has immutable tags, so a re-run must not push the same tag again.
+      - name: Check if image already exists
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids imageTag="${{ needs.calculate-version.outputs.version }}" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ needs.prepare.outputs.image_tag }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          IMAGE=${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${{ needs.calculate-version.outputs.version }}
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
 
-      - name: Image scan with Trivy
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: ${{ needs.prepare.outputs.image_tag }}
-          format: 'sarif'
-          output: 'trivy-image-results.sarif'
+  build:
+    name: Build and Deploy to Sandbox
+    runs-on: ubuntu-latest
+    if: ${{ vars.NCP_ONBOARDED == 'true' }}
+    environment: sandbox-apply
+    needs:
+      - calculate-version
+      - tests
 
-      - name: Upload Trivy results
-        uses: github/codeql-action/upload-sarif@v2
+    env:
+      CURRENT_ENVIRONMENT: sandbox
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # TODO: replace with ./.github/actions/build-and-scan-docker-images when the shared action is added
+      - name: Build Docker Image
+        run: docker build -t "${{ env.API_IMAGE_NAME }}:${{ needs.calculate-version.outputs.version }}" .
+
+      - name: Scan Docker Image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.API_IMAGE_NAME }}:${{ needs.calculate-version.outputs.version }}
+          format: sarif
+          output: trivy-image-results.sarif
+
+      - name: Upload image scan results
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.35.0
+        if: always() && hashFiles('trivy-image-results.sarif') != ''
+        continue-on-error: true
         with:
           sarif_file: trivy-image-results.sarif
           category: trivy-image
 
-  terraform-plan:
-    needs: prepare
+      - name: Configure AWS ECR Credentials - NCP Sandbox
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.NCP_SANDBOX_AWS_ACCOUNT_ID }}:role/${{ env.NCP_ECR_ROLE_NAME }}
+          role-session-name: gh-actions-ecr-repo=${{ env.NCP_CLIENT_ID }}-run=${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 900
+
+      - name: Push API to NCP Sandbox ECR
+        id: login-ecr
+        uses: HylandExperience/trebuchet-action@6b58a437f838b4359e74f2153c9c0b06e647f530 # v4.1.1
+        with:
+          action: push
+          immutable: false
+          repository: ${{ env.API_IMAGE_NAME }}
+          tag: ${{ needs.calculate-version.outputs.version }}
+          awsTags: "${{ env.AWS_API_IMAGE_TAGS }},environment:${{ env.CURRENT_ENVIRONMENT }}"
+
+      - name: Configure AWS Credentials - ${{ env.NCP_CLIENT_ID }} Sandbox
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.DATAVIZ_SANDBOX_AWS_ACCOUNT_ID }}:role/${{ env.GITHUB_DEPLOY_ROLE_NAME }}
+          role-session-name: gh-actions-deploy=${{ env.NCP_CLIENT_ID }}-run=${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 900
+
+      - name: Set IRSA Role Name
+        shell: bash
+        id: set-irsa-role-name
+        run: |
+          echo "IRSA_ROLE_NAME=${{ env.IRSA_ROLE_NAME_PREFIX }}-${{ env.CURRENT_ENVIRONMENT }}-${{ env.AWS_REGION }}-${{ env.NCP_CLUSTER_ID }}" >> $GITHUB_OUTPUT
+
+      # TODO: add ./.github/actions/deploy-to-environment (Rancher, OpenBao, Spacelift, Helm) to this repo, then
+      # enable the step below. Inputs follow the NCP standard.
+      #
+      # - name: Deploy to Sandbox
+      #   uses: ./.github/actions/deploy-to-environment
+      #   with:
+      #     NCP_AWS_ACCOUNT_ID: ${{ env.NCP_SANDBOX_AWS_ACCOUNT_ID }}
+      #     IRSA_ROLE_NAME: ${{ steps.set-irsa-role-name.outputs.IRSA_ROLE_NAME }}
+      #     NCP_CLIENT_ID: ${{ env.NCP_CLIENT_ID }}
+      #     BASE_NAMESPACE: ${{ env.BASE_NAMESPACE }}
+      #     CURRENT_ENVIRONMENT: ${{ env.CURRENT_ENVIRONMENT }}
+      #     API_IMAGE_NAME: ${{ env.API_IMAGE_NAME }}
+      #     VERSION: ${{ needs.calculate-version.outputs.version }}
+      #     HELM_WORKING_DIRECTORY: ${{ env.HELM_WORKING_DIRECTORY }}
+      #     AWS_REGION: ${{ env.AWS_REGION }}
+      #     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      #     VAULT_NAMESPACE: ${{ env.VAULT_NAMESPACE }}
+      #     RANCHER_URL: ${{ env.RANCHER_NONPROD }}
+      #     ESO_HELMCHART_VERSION: ${{ env.ESO_HELMCHART_VERSION }}
+      #     OPENBAO_URL: ${{ vars.OPENBAO_URL }}
+      #     clientCertificate: ${{ secrets.OPENBAO_MTLS_CERT }}
+      #     clientKey: ${{ secrets.OPENBAO_MTLS_KEY }}
+      #     NCP_CLUSTER_ID: ${{ env.NCP_CLUSTER_ID }}
+      #     TARGET_AWS_ACCOUNT_ID: ${{ env.DATAVIZ_SANDBOX_AWS_ACCOUNT_ID }}
+      #     SPACELIFT_ORG: ${{ vars.SPACELIFT_ORG }}
+      #     SPACELIFT_API_KEY_ID: ${{ secrets.SPACELIFT_API_KEY_ID }}
+      #     SPACELIFT_OIDC_AUDIENCE: ${{ vars.SPACELIFT_OIDC_AUDIENCE }}
+      #     NCP_ECR_ROLE_NAME: ${{ env.NCP_ECR_ROLE_NAME }}
+      #     GITHUB_DEPLOY_ROLE_NAME: ${{ env.GITHUB_DEPLOY_ROLE_NAME }}
+
+  release-dev:
+    name: Dev Deploy
     runs-on: ubuntu-latest
-    environment: ${{ needs.prepare.outputs.environment }}
+    if: ${{ vars.NCP_ONBOARDED == 'true' }}
+    environment: dev-apply
+    needs:
+      - build
+      - calculate-version
+
+    env:
+      CURRENT_ENVIRONMENT: dev
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS ECR Credentials - NCP Dev
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ env.NCP_DEV_AWS_ACCOUNT_ID }}:role/${{ env.NCP_ECR_ROLE_NAME }}
+          role-session-name: gh-actions-ecr-repo=${{ env.NCP_CLIENT_ID }}-run=${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 900
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v2
+      - name: Promote Image from Sandbox
+        uses: HylandExperience/trebuchet-action@6b58a437f838b4359e74f2153c9c0b06e647f530 # v4.1.1
         with:
-          terraform_version: 1.6.0
+          action: copy
+          source-account-id: ${{ env.NCP_SANDBOX_AWS_ACCOUNT_ID }}
+          source-role-arn: arn:aws:iam::${{ env.NCP_SANDBOX_AWS_ACCOUNT_ID }}:role/ECR_Pull
+          immutable: true
+          repository: ${{ env.API_IMAGE_NAME }}
+          tag: ${{ needs.calculate-version.outputs.version }}
+          awsTags: "${{ env.AWS_API_IMAGE_TAGS }},environment:${{ env.CURRENT_ENVIRONMENT }}"
 
-      - name: Terraform plan
-        working-directory: deployments/terraform/src/api
+      - name: Set IRSA Role Name
+        shell: bash
+        id: set-irsa-role-name
         run: |
-          terraform init \
-            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ needs.prepare.outputs.environment }}/terraform.tfstate" \
-            -backend-config="region=${{ secrets.AWS_REGION }}"
-          terraform plan \
-            -var-file="tfvar_configs/${{ needs.prepare.outputs.environment }}.tfvars" \
-            -out=tfplan
+          echo "IRSA_ROLE_NAME=${{ env.IRSA_ROLE_NAME_PREFIX }}-${{ env.CURRENT_ENVIRONMENT }}-${{ env.AWS_REGION }}-${{ env.NCP_CLUSTER_ID }}" >> $GITHUB_OUTPUT
 
-      - name: Upload Terraform plan
-        uses: actions/upload-artifact@v3
-        with:
-          name: terraform-plan-${{ needs.prepare.outputs.environment }}
-          path: deployments/terraform/src/api/tfplan
+      # TODO: enable ./.github/actions/deploy-to-environment for Dev, as in the Sandbox job
+      # (NCP_AWS_ACCOUNT_ID: NCP_DEV_AWS_ACCOUNT_ID, TARGET_AWS_ACCOUNT_ID: DATAVIZ_DEV_AWS_ACCOUNT_ID).
 
-  terraform-apply:
-    needs: [prepare, terraform-plan]
+  release-staging:
+    name: Staging Deploy
     runs-on: ubuntu-latest
-    environment: ${{ needs.prepare.outputs.environment }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ vars.NCP_ONBOARDED == 'true' }}
+    environment: staging-apply
+    needs:
+      - build
+      - calculate-version
+      - release-dev
+
+    env:
+      CURRENT_ENVIRONMENT: staging
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS ECR Credentials - NCP Staging
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ env.NCP_STAGING_AWS_ACCOUNT_ID }}:role/${{ env.NCP_ECR_ROLE_NAME }}
+          role-session-name: gh-actions-ecr-repo=${{ env.NCP_CLIENT_ID }}-run=${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 900
 
-      - name: Download Terraform plan
-        uses: actions/download-artifact@v3
+      - name: Promote API Image from Dev
+        uses: HylandExperience/trebuchet-action@6b58a437f838b4359e74f2153c9c0b06e647f530 # v4.1.1
         with:
-          name: terraform-plan-${{ needs.prepare.outputs.environment }}
-          path: deployments/terraform/src/api
+          action: copy
+          source-account-id: ${{ env.NCP_DEV_AWS_ACCOUNT_ID }}
+          source-role-arn: arn:aws:iam::${{ env.NCP_DEV_AWS_ACCOUNT_ID }}:role/ECR_Pull
+          immutable: true
+          repository: ${{ env.API_IMAGE_NAME }}
+          tag: ${{ needs.calculate-version.outputs.version }}
+          awsTags: "${{ env.AWS_API_IMAGE_TAGS }},environment:${{ env.CURRENT_ENVIRONMENT }}"
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v2
-
-      - name: Terraform apply
-        working-directory: deployments/terraform/src/api
+      - name: Set IRSA Role Name
+        shell: bash
+        id: set-irsa-role-name
         run: |
-          terraform init \
-            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ needs.prepare.outputs.environment }}/terraform.tfstate" \
-            -backend-config="region=${{ secrets.AWS_REGION }}"
-          terraform apply -auto-approve tfplan
+          echo "IRSA_ROLE_NAME=${{ env.IRSA_ROLE_NAME_PREFIX }}-${{ env.CURRENT_ENVIRONMENT }}-${{ env.AWS_REGION }}-${{ env.NCP_CLUSTER_ID }}" >> $GITHUB_OUTPUT
 
-  deploy:
-    needs: [prepare, build-and-push, terraform-apply]
-    runs-on: ubuntu-latest
-    environment: ${{ needs.prepare.outputs.environment }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v3
-
-      - name: Update kubeconfig
-        run: |
-          aws eks update-kubeconfig \
-            --name ${{ secrets.EKS_CLUSTER_NAME }} \
-            --region ${{ secrets.AWS_REGION }}
-
-      - name: Deploy Helm chart
-        run: |
-          helm upgrade --install sample-api deployments/helm/sample-api \
-            --namespace ${{ needs.prepare.outputs.environment }} \
-            --create-namespace \
-            --values deployments/helm/sample-api/values-${{ needs.prepare.outputs.environment }}.yaml \
-            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
-            --set image.tag=${{ needs.prepare.outputs.version }} \
-            --wait \
-            --timeout 5m
-
-      - name: Verify deployment
-        run: |
-          kubectl rollout status deployment/sample-api \
-            -n ${{ needs.prepare.outputs.environment }} \
-            --timeout=5m
-
-  notify:
-    needs: [prepare, deploy]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Send deployment notification
-        uses: slackapi/slack-github-action@v1.24.0
-        with:
-          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
-          payload: |
-            {
-              "text": "Deployment to ${{ needs.prepare.outputs.environment }}",
-              "blocks": [
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": "*Version:* ${{ needs.prepare.outputs.version }}\n*Status:* ${{ job.status }}"
-                  }
-                }
-              ]
-            }
+      # TODO: enable ./.github/actions/deploy-to-environment for Staging, as in the Sandbox job
+      # (NCP_AWS_ACCOUNT_ID: NCP_STAGING_AWS_ACCOUNT_ID, TARGET_AWS_ACCOUNT_ID: DATAVIZ_STAGING_AWS_ACCOUNT_ID).
